@@ -21,6 +21,14 @@ WEATHER = os.getenv("WEATHER_ENABLED", "true").lower() == "true"
 RECORD = os.getenv("RECORD_ENABLED", "false").lower() == "true"
 DATA = Path("/data/recordings")
 CACHE = {}
+CONFIG = Path("/config/weather.json")
+
+def locations():
+    try:
+        return json.loads(CONFIG.read_text())
+    except FileNotFoundError:
+        return []
+
 os.umask(0o077)
 
 def resolve(host):
@@ -34,28 +42,30 @@ def resolve(host):
                 return str(ip)
     raise ValueError("No public upstream IPv4")
 
-def live():
+def live(city):
     now = time.monotonic()
-    if CACHE.get("until", 0) > now:
-        return CACHE["data"]
-    q = {"latitude": 47.08, "longitude": 8.34,
+    key = (city["latitude"], city["longitude"], city["timezone"])
+    cached = CACHE.get(key, {})
+    if cached.get("until", 0) > now:
+        return cached["data"]
+    q = {"latitude": city["latitude"], "longitude": city["longitude"],
          "current": "temperature_2m,apparent_temperature,relative_humidity_2m",
          "daily": "temperature_2m_max,temperature_2m_min",
-         "timezone": "Europe/Zurich", "forecast_days": 5}
+         "timezone": city["timezone"], "forecast_days": 5}
     with urlopen("https://api.open-meteo.com/v1/forecast?" + urlencode(q), timeout=8) as r:
         data = json.load(r)
-    CACHE.update(data=data, until=now+600)
+    CACHE[key] = dict(data=data, until=now+600)
     return data
 
 def temp(x):
     return struct.pack("b", max(-128, min(127, round(float(x)))))[0]
 
-def encode(body, data):
-    if len(body) != 353 or int.from_bytes(body[:2], "little") != 2866:
+def encode(body, data, city):
+    if len(body) != 353 or int.from_bytes(body[:2], "little") != city["template_id"]:
         raise ValueError("Unexpected template")
     b = bytearray(body)
-    struct.pack_into("<H", b, 0, 30000)
-    name = "Ebikon".encode("utf-16-le")
+    struct.pack_into("<H", b, 0, city["id"])
+    name = city["name"].encode("utf-16-le")
     b[2] = len(name)
     b[3:67] = name.ljust(64, b"\0")
     c, d = data["current"], data["daily"]
@@ -75,9 +85,9 @@ def citylist(body):
         return body
     if not {"2866,Lucerne", "2851,Zurich", "2869,Bern"}.issubset(lines):
         return body
-    if any(x.startswith("30000,") for x in lines):
-        return body
-    lines.append("30000,Ebikon")
+    for city in locations():
+        if not any(x.startswith(str(city["id"])+",") for x in lines):
+            lines.append(f'{city["id"]},{city["name"]}')
     lines.sort(key=lambda x: x.split(",", 1)[-1].casefold())
     return ("\n".join(lines) + "\n").encode()
 
@@ -95,10 +105,12 @@ class Proxy(BaseHTTPRequestHandler):
             return
         u = urlsplit(self.path)
         q = parse_qs(u.query)
-        eb = WEATHER and host == "file.mediayou.net" and u.path == "/cgi-bin/GetWorldWeather" and q.get("widx_m") == ["30000"]
+        eb = WEATHER and host == "file.mediayou.net" and u.path == "/cgi-bin/GetWorldWeather" 
+        city = next((c for c in locations() if q.get("widx_m") == [str(c["id"])]), None) if eb else None
+        eb = city is not None
         path = self.path
         if eb:
-            q["widx_m"] = ["2866"]
+            q["widx_m"] = [str(city["template_id"])]
             path = u.path + "?" + urlencode(q, doseq=True)
         conn = None
         started = False
@@ -124,7 +136,7 @@ class Proxy(BaseHTTPRequestHandler):
             if eb and (r.status != 200 or not identity):
                 raise ValueError("Weather upstream unavailable")
             if WEATHER and host == "file.mediayou.net" and r.status == 200 and identity:
-                body = encode(body, live()) if eb else citylist(body)
+                body = encode(body, live(city), city) if eb else citylist(body)
             started = True
             self.send_response_only(r.status, r.reason)
             for k, v in r.getheaders():
