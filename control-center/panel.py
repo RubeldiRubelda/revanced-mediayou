@@ -61,7 +61,7 @@ def cast(action, args=None, service="AVTransport", timeout=20, physical=False):
     return {n.tag.split("}")[-1]:n.text or "" for n in list(root.find(f"{{{soap}}}Body"))[0]}
 
 def playback(physical=False):
-    result={"state":"Unavailable","title":"","artist":"","album":"","position":"00:00:00","duration":"00:00:00","volume":None,"input_format":"","source":"","has_uri":False}
+    result={"state":"Unavailable","title":"","artist":"","album":"","position":"00:00:00","duration":"00:00:00","volume":None,"input_format":"","source":"","has_uri":False,"cover":""}
     def query(action,args=None,service="AVTransport"):
         try: return cast(action,args,service,timeout=2,physical=physical)
         except (OSError,ValueError,ET.ParseError,KeyError,IndexError,TypeError,AttributeError): return {}
@@ -82,6 +82,9 @@ def playback(physical=False):
             for n in ET.fromstring(meta).iter():
                 tag=n.tag.split("}")[-1]
                 if tag in ("title","artist","album") and n.text and not result[tag]: result[tag]=n.text
+                if tag=="albumArtURI" and n.text:
+                    base=f'http://{os.environ["BRIDGE_IP"]}:{os.environ.get("CAST_PORT","8093")}/cover/'
+                    if n.text.startswith(base): result["cover"]=n.text[len(base):]
                 if tag=="res":
                     fields=n.get("protocolInfo","").split(":")
                     if len(fields)>=3 and not result["input_format"]: result["input_format"]=fields[2]
@@ -151,6 +154,15 @@ class Panel(BaseHTTPRequestHandler):
             self.send_header("Content-Length", "0")
             self.end_headers()
             return
+        if self.path.startswith("/cover/"):
+            import re
+            if not re.fullmatch(r"/cover/[0-9a-f-]{36}\.jpg",self.path): return self.send_error(404)
+            url=f'http://{os.environ["BRIDGE_IP"]}:{os.environ.get("CAST_PORT","8093")}'+self.path
+            try:
+                with urllib.request.urlopen(url,timeout=5) as response: data=response.read(1000001)
+                if len(data)>1000000 or not data.startswith(bytes.fromhex("ffd8ff")): return self.send_error(404)
+                self.send_response(200); self.send_header("Content-Type","image/jpeg"); self.send_header("Content-Length",str(len(data))); self.send_header("Cache-Control","private, max-age=300"); self.end_headers(); self.wfile.write(data); return
+            except OSError: return self.send_error(404)
         if self.path == "/api/status":
             body=json.dumps(dashboard()).encode()
             self.send_response(200); self.send_header("Content-Type","application/json"); self.send_header("Cache-Control","no-store"); self.send_header("Content-Length",str(len(body))); self.end_headers(); self.wfile.write(body); return
@@ -161,7 +173,7 @@ class Panel(BaseHTTPRequestHandler):
         devices = '<article class="wide"><h2>Devices &amp; network</h2><dl>'+''.join(f'<dt>{html.escape(k)}</dt><dd>{html.escape(v)}</dd>' for k,v in [("Server",os.environ["BRIDGE_IP"]),("Soundmaster",os.environ["RADIO_IP"]+":52525"),("Metrolist controller (configured)",os.environ["PHONE_IP"]+":57643"),("Proxy port",os.environ.get("HTTP_PORT","8088")),("Cast port",os.environ.get("CAST_PORT","8093")),("Panel port",os.environ.get("PANEL_PORT","8092"))])+'</dl><p id="radio">Checking radio…</p></article>'
         rows = "".join("<p>"+html.escape(str(c["id"])+" · "+c["name"]+" · "+str(c["latitude"])+", "+str(c["longitude"])+" · template "+str(c["template_id"]))+f'<form method="post" action="/weather/delete"><input type="hidden" name="csrf" value="{CSRF}"><input type="hidden" name="id" value="{c["id"]}"><button>Delete</button></form></p>' for c in locations())
         weather = f'<article><h2>Weather locations</h2>{rows}<form method="post" action="/weather/save"><input type="hidden" name="csrf" value="{CSRF}"><label>Custom ID <input name="id" type="number" min="30000" max="65535" value="30000" required></label><label>Name <input name="name" required></label><label>Latitude <input name="latitude" type="number" step="any" required></label><label>Longitude <input name="longitude" type="number" step="any" required></label><label>Swiss template ID <input name="template_id" type="number" value="2866" required></label><label>Timezone <input name="timezone" value="Europe/Zurich" required></label><button>Save / replace ID</button></form></article>'
-        controls=f'<article class="wide"><h2>Now playing · physical radio</h2><p id="state">Loading…</p><h3 id="title">—</h3><p id="artist"></p><progress id="progress" value="0" max="1"></progress><p id="position">—</p><p id="formats"></p><p id="source"></p><p id="virtual"></p><small>Playback controls below target the integrated cast bridge, not other players.</small><p id="current-volume"></p><form method="post" action="/cast"><input type="hidden" name="csrf" value="{CSRF}"><button name="action" value="Play">Play</button> <button name="action" value="Pause">Pause</button> <button name="action" value="Stop">Stop</button><label>Volume <input name="volume" type="number" min="0" max="100" value="20"></label><button name="action" value="Volume">Set volume</button><label>Seek to seconds <input name="seconds" type="number" min="0" value="0"></label><button name="action" value="Seek">Seek</button></form></article>'
+        controls=f'<article class="wide"><h2>Now playing · physical radio</h2><p id="state">Loading…</p><img id="cover" data-bridge="{html.escape(os.environ['BRIDGE_IP']+':'+os.environ.get('CAST_PORT','8093'),quote=True)}" alt="Album cover" hidden style="width:140px;border-radius:12px"><h3 id="title">—</h3><p id="artist"></p><progress id="progress" value="0" max="1"></progress><p id="position">—</p><p id="formats"></p><p id="source"></p><p id="virtual"></p><small>Playback controls below target the integrated cast bridge, not other players.</small><p id="current-volume"></p><form method="post" action="/cast"><input type="hidden" name="csrf" value="{CSRF}"><button name="action" value="Play">Play</button> <button name="action" value="Pause">Pause</button> <button name="action" value="Stop">Stop</button><label>Volume <input name="volume" type="number" min="0" max="100" value="20"></label><button name="action" value="Volume">Set volume</button><label>Seek to seconds <input name="seconds" type="number" min="0" value="0"></label><button name="action" value="Seek">Seek</button></form></article>'
         body = ("""<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>ReVanced Control Center</title><style>body{background:#10151e;color:#eef2f7;font:16px system-ui;margin:40px auto;padding:0 20px;max-width:900px}main{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:16px;align-items:start}article{background:#1b2533;padding:22px;border-radius:12px} .wide{grid-column:1/-1}dl{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}dd{margin:0;overflow-wrap:anywhere}dt{color:#aab6c7}progress{width:100%;accent-color:#93c5fd}h3{font-size:25px;margin:12px 0}h2{font-size:18px;color:#93c5fd}small{color:#aab6c7}label{display:block;margin:10px 0}input{display:block;width:90%;padding:7px;background:#10151e;color:white;border:1px solid #536078}button{padding:8px;background:#93c5fd;border:0;border-radius:5px}a{color:#93c5fd}</style><h1>ReVanced MediaYou</h1><p>Control Center · Integrated development preview</p><main>""" + cards + controls + devices + weather + """</main><p><a href="/">Refresh status</a></p><small>Last update: <span id="updated">—</span>. Weather changes apply to the integrated proxy.</small><script>
 const put=(id,value)=>document.getElementById(id).textContent=value;
 const sec=t=>String(t||"0").split(":").reduce((a,b)=>a*60+(Number(b)||0),0);
@@ -171,7 +183,7 @@ const res=await fetch("/api/status",{cache:"no-store"});
 if(!res.ok)throw Error("HTTP "+res.status);
 const d=await res.json(),p=d.playback;
 put("proxy",d.proxy);put("bridge",d.bridge);put("radio",d.radio);put("state",p.state);
-put("title",p.title||"No track metadata");put("artist",[p.artist,p.album].filter(Boolean).join(" · "));
+put("title",p.title||"No track metadata");const same=p.title&&p.title===d.virtual.title&&p.source===document.getElementById("cover").dataset.bridge;put("artist",[p.artist||(same?d.virtual.artist:""),p.album||(same?d.virtual.album:"")].filter(Boolean).join(" · "));const art=document.getElementById("cover"),id=p.cover||(same?d.virtual.cover:"");if(id){const src="/cover/"+id;if(art.getAttribute("src")!==src)art.src=src;art.hidden=false;}else{art.hidden=true;art.removeAttribute("src");}
 const bar=document.getElementById("progress");bar.max=Math.max(1,sec(p.duration));bar.value=Math.min(bar.max,sec(p.position));
 put("position",p.position+" / "+p.duration);put("formats","Radio format: "+(p.input_format||"Not reported"));put("source","Stream host: "+(p.source||"Not reported"));put("virtual","Integrated bridge: "+d.virtual.state+" · "+(d.virtual.title||"No track metadata")+(d.virtual.input_format?" · "+d.virtual.input_format:""));
 put("current-volume","Radio volume: "+(p.volume===null?"Unavailable":p.volume+"%"));put("updated",d.updated);
