@@ -2,7 +2,8 @@ import os, socket, threading, time, subprocess, urllib.request, uuid, xml.etree.
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit
 from xml.sax.saxutils import escape
-from metadata import lookup, cover
+from metadata import lookup, cover, original_cover, valid_art
+original_art={}
 UPNP='urn:schemas-upnp-org:metadata-1-0/upnp/'
 DC='http://purl.org/dc/elements/1.1/'
 ET.register_namespace('upnp',UPNP)
@@ -14,7 +15,21 @@ def enriched(meta,duration):
         root=ET.fromstring(meta)
         item=next(n for n in root.iter() if local(n.tag)=='item')
         fields={local(n.tag):n.text or '' for n in item}
-        if fields.get('artist') and fields.get('albumArtURI'): return meta
+        art=fields.get('albumArtURI','')
+        if valid_art(art):
+            import hashlib
+            ident=str(uuid.uuid5(uuid.NAMESPACE_URL,art))
+            data=original_cover(art)
+            for n in item:
+                if local(n.tag)=='albumArtURI':
+                    if data:
+                        with lock:
+                            original_art.clear(); original_art[ident]=data
+                        n.text=BASE+'/cover/'+ident+'.jpg'
+                    else: item.remove(n)
+                    break
+            return ET.tostring(root,encoding='unicode')
+        if fields.get('artist'): return meta
         result=lookup(fields.get('title',''),duration,fields.get('artist') or fields.get('creator',''))
         for key in ('artist','album'):
             if result.get(key) and not fields.get(key): ET.SubElement(item,'{'+UPNP+'}'+key).text=result[key]
@@ -122,7 +137,8 @@ class Handler(BaseHTTPRequestHandler):
                 target=BASE+self.path
                 if target not in state["meta"]: return self.send(404)
             if not self.path.endswith(".jpg"): return self.send(404)
-            data=cover(self.path[7:-4])
+            with lock: data=original_art.get(self.path[7:-4])
+            if not data: data=cover(self.path[7:-4])
             return self.send(200,data,"image/jpeg") if data else self.send(404)
         if self.path=="/root.xml": return self.send(200,desc())
         if self.path=="/health": return self.send(200,b"OK","text/plain")
