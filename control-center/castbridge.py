@@ -3,7 +3,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit
 from xml.sax.saxutils import escape
 IP=os.environ["BRIDGE_IP"]; RADIO=os.environ["RADIO_IP"]; PHONE=os.environ["PHONE_IP"]; PORT=int(os.getenv("CAST_PORT","8091"))
-BASE=f"http://{IP}:{PORT}"; UDN="uuid:"+str(uuid.uuid5(uuid.NAMESPACE_DNS,"revanced-cast-"+IP)); DEVICE="urn:schemas-upnp-org:device:MediaRenderer:1"; SOAP="http://schemas.xmlsoap.org/soap/envelope/"
+BASE=f"http://{IP}:{PORT}"; UDN="uuid:"+str(uuid.uuid5(uuid.NAMESPACE_DNS,"revanced-cast-"+IP+":"+str(PORT))); DEVICE="urn:schemas-upnp-org:device:MediaRenderer:1"; SOAP="http://schemas.xmlsoap.org/soap/envelope/"
 SERVICES=["AVTransport","RenderingControl","ConnectionManager"]; urn=lambda s:f"urn:schemas-upnp-org:service:{s}:1"
 A={"AVTransport":{"SetAVTransportURI":("InstanceID CurrentURI CurrentURIMetaData",""),"Seek":("InstanceID Unit Target",""),"Play":("InstanceID Speed",""),"Stop":("InstanceID",""),"Pause":("InstanceID",""),"GetTransportInfo":("InstanceID","CurrentTransportState CurrentTransportStatus CurrentSpeed"),"GetPositionInfo":("InstanceID","Track TrackDuration TrackMetaData TrackURI RelTime AbsTime RelCount AbsCount"),"GetMediaInfo":("InstanceID","NrTracks MediaDuration CurrentURI CurrentURIMetaData NextURI NextURIMetaData PlayMedium RecordMedium WriteStatus"),"GetCurrentTransportActions":("InstanceID","Actions"),"GetTransportSettings":("InstanceID","PlayMode RecQualityMode")},"RenderingControl":{"GetVolume":("InstanceID Channel","CurrentVolume"),"SetVolume":("InstanceID Channel DesiredVolume",""),"GetMute":("InstanceID Channel","CurrentMute"),"SetMute":("InstanceID Channel DesiredMute","")},"ConnectionManager":{"GetProtocolInfo":("","Source Sink"),"GetCurrentConnectionIDs":("","ConnectionIDs"),"GetCurrentConnectionInfo":("ConnectionID","RcsID AVTransportID ProtocolInfo PeerConnectionManager PeerConnectionID Direction Status")}}
 TYPES={"InstanceID":"ui4","Track":"ui4","NrTracks":"ui4","CurrentVolume":"ui2","DesiredVolume":"ui2","CurrentMute":"boolean","DesiredMute":"boolean","RelCount":"i4","AbsCount":"i4","ConnectionID":"i4","RcsID":"i4","AVTransportID":"i4","PeerConnectionID":"i4"}
@@ -18,7 +18,7 @@ def radio(s,a,v):
     return {local(n.tag):n.text or "" for n in list(root.find(f"{{{SOAP}}}Body"))[0]}
 def desc():
     services="".join(f"<service><serviceType>{urn(s)}</serviceType><serviceId>urn:upnp-org:serviceId:{s}</serviceId><SCPDURL>/{s}.xml</SCPDURL><controlURL>/{s}/Control</controlURL><eventSubURL>/{s}/Event</eventSubURL></service>" for s in SERVICES)
-    return f'<root xmlns="urn:schemas-upnp-org:device-1-0"><specVersion><major>1</major><minor>0</minor></specVersion><device><deviceType>{DEVICE}</deviceType><friendlyName>ReVanced Cast Bridge</friendlyName><manufacturer>ReVanced</manufacturer><modelName>MP3 Bridge</modelName><UDN>{UDN}</UDN><serviceList>{services}</serviceList></device></root>'.encode()
+    return f'<root xmlns="urn:schemas-upnp-org:device-1-0"><specVersion><major>1</major><minor>0</minor></specVersion><device><deviceType>{DEVICE}</deviceType><friendlyName>ReVanced Control Center</friendlyName><manufacturer>ReVanced</manufacturer><modelName>MP3 Bridge</modelName><UDN>{UDN}</UDN><serviceList>{services}</serviceList></device></root>'.encode()
 def scpd(s):
     actions=[]; names=set()
     for a,(ins,outs) in A[s].items():
