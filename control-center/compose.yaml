@@ -29,3 +29,13 @@ services:
     read_only: true
     security_opt: [no-new-privileges:true]
     cap_drop: [ALL]
+  googlecast:
+    profiles: ["googlecast"]
+    build:
+      context: .
+      dockerfile: Dockerfile.googlecast
+    network_mode: host
+    env_file: .env
+    restart: unless-stopped
+    security_opt: [no-new-privileges:true]
+    cap_drop: [ALL]
