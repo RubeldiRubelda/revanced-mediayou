@@ -1,3 +1,4 @@
+import http.client
 import os, socket, threading, time, subprocess, urllib.request, uuid, re, xml.etree.ElementTree as ET
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit
@@ -161,20 +162,25 @@ class Handler(BaseHTTPRequestHandler):
                 if first>=total or last<first:
                     self.send_response(416); self.send_header("Content-Range",f"bytes */{total}"); self.send_header("Content-Length","0"); self.end_headers(); return
             def block(offset):
-                end=min(last,offset+65535)
-                for attempt in range(2):
+                # Bound each request and avoid crossing binary MiB boundaries.
+                count=min(last-offset+1,65536,1048576-offset%1048576)
+                for attempt in range(6):
                     with lock:
                         if state["generation"]!=gen: raise ValueError("Superseded media")
+                    end=offset+count-1
                     try:
                         with media_request(uri,headers={"Range":f"bytes={offset}-{end}","Accept-Encoding":"identity"}) as upstream:
                             if upstream.status!=206 or upstream.headers.get("Content-Range")!=f"bytes {offset}-{end}/{total}":
                                 raise ValueError("Unexpected upstream range")
-                            data=upstream.read(end-offset+2)
-                            if len(data)!=end-offset+1: raise ValueError("Incomplete block")
+                            data=upstream.read(count+1)
+                            if len(data)!=count: raise ValueError("Incomplete block")
+                            if attempt: print(f"Range recovered {offset}-{end}",flush=True)
                             return data
-                    except (OSError,ValueError):
-                        if attempt: raise
-                        time.sleep(.25)
+                    except (OSError,ValueError,http.client.HTTPException) as exc:
+                        print(f"Range {offset}-{end}/{total} attempt {attempt+1}: {type(exc).__name__} {getattr(exc,'code','')}",flush=True)
+                        if attempt==5: raise
+                        if count>4096: count=max(4096,count//2)
+                        time.sleep(min(.25*(attempt+1),1))
             # Verify the first block before returning success to FFmpeg.
             data=b"" if head else block(first)
             self.send_response(206 if requested else 200)
@@ -189,7 +195,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.wfile.write(data); offset+=len(data)
                 if offset>last:break
                 data=block(offset)
-        except (OSError,ValueError,KeyError,TypeError) as e:
+        except (OSError,ValueError,KeyError,TypeError,http.client.HTTPException) as e:
             print("Range adapter:",type(e).__name__,getattr(e,"code",""),flush=True)
             if not started:self.send(502)
     def do_HEAD(self):
