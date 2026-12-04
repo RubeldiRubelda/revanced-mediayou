@@ -57,3 +57,33 @@ def cover(release):
         if len(data)<=1000000 and data.startswith(b"\xff\xd8\xff"): return data
     except (OSError,ValueError): pass
     return b""
+
+# Only original artwork from explicitly supported public image hosts.
+from io import BytesIO
+from PIL import Image
+from urllib.parse import urlsplit
+import hashlib
+
+def valid_art(url):
+    try:
+        p=urlsplit(url)
+        return p.scheme=="https" and p.hostname in ("i.ytimg.com","lh3.googleusercontent.com","lh3.google.com") and not p.username and p.port in (None,443)
+    except ValueError: return False
+
+class ArtRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self,req,fp,code,msg,headers,newurl):
+        if not valid_art(newurl): raise ValueError("Artwork redirect rejected")
+        return super().redirect_request(req,fp,code,msg,headers,newurl)
+
+@lru_cache(maxsize=32)
+def original_cover(url):
+    if not valid_art(url): return b""
+    try:
+        with urllib.request.build_opener(ArtRedirect()).open(urllib.request.Request(url,headers={"User-Agent":UA}),timeout=2) as r:
+            data=r.read(2000001)
+        if len(data)>2000000:return b""
+        with Image.open(BytesIO(data)) as image:
+            if image.width*image.height>16000000:return b""
+            image.thumbnail((250,250))
+            out=BytesIO(); image.convert("RGB").save(out,format="JPEG",quality=85);return out.getvalue()
+    except (OSError,ValueError,Image.DecompressionBombError):return b""
