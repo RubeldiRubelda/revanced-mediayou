@@ -8,7 +8,7 @@ import time
 import socket
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from urllib.parse import parse_qs
+from urllib.parse import parse_qs, urlsplit
 from zoneinfo import ZoneInfo
 from threading import RLock
 import xml.etree.ElementTree as ET
@@ -48,32 +48,47 @@ def check(url):
     except (OSError, ValueError):
         return "Unreachable"
 
-def cast(action, args=None, service="AVTransport", timeout=20):
+def cast(action, args=None, service="AVTransport", timeout=20, physical=False):
     soap="http://schemas.xmlsoap.org/soap/envelope/"
     urn=f"urn:schemas-upnp-org:service:{service}:1"
     fields="".join(f"<{k}>{escape(str(v))}</{k}>" for k,v in dict(InstanceID=0, **(args or {})).items())
     body=f'<s:Envelope xmlns:s="{soap}"><s:Body><u:{action} xmlns:u="{urn}">{fields}</u:{action}></s:Body></s:Envelope>'
-    url=f'http://{os.environ["BRIDGE_IP"]}:{os.environ.get("CAST_PORT","8093")}/{service}/Control'
+    host=os.environ["RADIO_IP"]+":52525" if physical else os.environ["BRIDGE_IP"]+":"+os.environ.get("CAST_PORT","8093")
+    url=f"http://{host}/{service}/Control"
     req=urllib.request.Request(url,data=body.encode(),headers={"Content-Type":"text/xml","SOAPACTION":f'"{urn}#{action}"'})
     with urllib.request.urlopen(req,timeout=timeout) as response:
         root=ET.fromstring(response.read())
     return {n.tag.split("}")[-1]:n.text or "" for n in list(root.find(f"{{{soap}}}Body"))[0]}
 
-def playback():
-    result={"state":"Unavailable","title":"","artist":"","album":"","position":"00:00:00","duration":"00:00:00","volume":None,"input_format":"","output_format":"MP3 · 128 kbps · 44.1 kHz · stereo"}
+def playback(physical=False):
+    result={"state":"Unavailable","title":"","artist":"","album":"","position":"00:00:00","duration":"00:00:00","volume":None,"input_format":"","source":"","has_uri":False}
+    def query(action,args=None,service="AVTransport"):
+        try: return cast(action,args,service,timeout=2,physical=physical)
+        except (OSError,ValueError,ET.ParseError,KeyError,IndexError,TypeError,AttributeError): return {}
+    result["state"]=query("GetTransportInfo").get("CurrentTransportState","Unavailable")
+    info=query("GetPositionInfo")
+    media=query("GetMediaInfo") if physical else {}
+    result.update(position=info.get("RelTime") or "00:00:00",duration=info.get("TrackDuration") or media.get("MediaDuration") or "00:00:00")
+    uri=info.get("TrackURI") or media.get("CurrentURI") or ""
     try:
-        result["state"]=cast("GetTransportInfo",timeout=3).get("CurrentTransportState","Unknown")
-        info=cast("GetPositionInfo",timeout=3)
-        result.update(position=info.get("RelTime","00:00:00"),duration=info.get("TrackDuration","00:00:00"))
-        if info.get("TrackMetaData"):
-            for n in ET.fromstring(info["TrackMetaData"]).iter():
+        parsed=urlsplit(uri)
+        if parsed.hostname:
+            result["source"]=parsed.hostname+(":"+str(parsed.port) if parsed.port else "")
+            result["has_uri"]=True
+    except ValueError: pass
+    for meta in (info.get("TrackMetaData"),media.get("CurrentURIMetaData")):
+        if not meta: continue
+        try:
+            for n in ET.fromstring(meta).iter():
                 tag=n.tag.split("}")[-1]
-                if tag in ("title","artist","album"): result[tag]=n.text or ""
-                if tag=="res": result["input_format"]=n.get("protocolInfo","").split(":")[2] if len(n.get("protocolInfo","").split(":"))>=3 else ""
-    except (OSError,ValueError,ET.ParseError,KeyError,IndexError,TypeError): pass
-    try:
-        result["volume"]=int(cast("GetVolume",{"Channel":"Master"},"RenderingControl",timeout=3)["CurrentVolume"])
-    except (OSError,ValueError,ET.ParseError,KeyError,IndexError,TypeError): pass
+                if tag in ("title","artist","album") and n.text and not result[tag]: result[tag]=n.text
+                if tag=="res":
+                    fields=n.get("protocolInfo","").split(":")
+                    if len(fields)>=3 and not result["input_format"]: result["input_format"]=fields[2]
+        except ET.ParseError: pass
+    if physical:
+        try: result["volume"]=int(query("GetVolume",{"Channel":"Master"},"RenderingControl")["CurrentVolume"])
+        except (ValueError,KeyError,TypeError): pass
     return result
 
 def radio_reachable():
@@ -82,12 +97,13 @@ def radio_reachable():
     except OSError: return "UPnP port unreachable"
 
 def dashboard():
-    with ThreadPoolExecutor(max_workers=4) as pool:
-        p=pool.submit(playback)
+    with ThreadPoolExecutor(max_workers=5) as pool:
+        p=pool.submit(playback,True)
+        virtual=pool.submit(playback,False)
         r=pool.submit(radio_reachable)
         proxy=pool.submit(check,TARGETS["MediaYou proxy"])
         bridge=pool.submit(check,TARGETS["Cast bridge"])
-        return {"playback":p.result(),"radio":r.result(),"proxy":proxy.result(),"bridge":bridge.result(),"updated":time.strftime("%H:%M:%S")}
+        return {"playback":p.result(),"virtual":virtual.result(),"radio":r.result(),"proxy":proxy.result(),"bridge":bridge.result(),"updated":time.strftime("%H:%M:%S")}
 
 class Panel(BaseHTTPRequestHandler):
     def authorized(self):
@@ -145,7 +161,7 @@ class Panel(BaseHTTPRequestHandler):
         devices = '<article class="wide"><h2>Devices &amp; network</h2><dl>'+''.join(f'<dt>{html.escape(k)}</dt><dd>{html.escape(v)}</dd>' for k,v in [("Server",os.environ["BRIDGE_IP"]),("Soundmaster",os.environ["RADIO_IP"]+":52525"),("Metrolist controller (configured)",os.environ["PHONE_IP"]+":57643"),("Proxy port",os.environ.get("HTTP_PORT","8088")),("Cast port",os.environ.get("CAST_PORT","8093")),("Panel port",os.environ.get("PANEL_PORT","8092"))])+'</dl><p id="radio">Checking radio…</p></article>'
         rows = "".join("<p>"+html.escape(str(c["id"])+" · "+c["name"]+" · "+str(c["latitude"])+", "+str(c["longitude"])+" · template "+str(c["template_id"]))+f'<form method="post" action="/weather/delete"><input type="hidden" name="csrf" value="{CSRF}"><input type="hidden" name="id" value="{c["id"]}"><button>Delete</button></form></p>' for c in locations())
         weather = f'<article><h2>Weather locations</h2>{rows}<form method="post" action="/weather/save"><input type="hidden" name="csrf" value="{CSRF}"><label>Custom ID <input name="id" type="number" min="30000" max="65535" value="30000" required></label><label>Name <input name="name" required></label><label>Latitude <input name="latitude" type="number" step="any" required></label><label>Longitude <input name="longitude" type="number" step="any" required></label><label>Swiss template ID <input name="template_id" type="number" value="2866" required></label><label>Timezone <input name="timezone" value="Europe/Zurich" required></label><button>Save / replace ID</button></form></article>'
-        controls=f'<article class="wide"><h2>Now playing</h2><p id="state">Loading…</p><h3 id="title">—</h3><p id="artist"></p><progress id="progress" value="0" max="1"></progress><p id="position">—</p><p id="formats"></p><p id="current-volume"></p><form method="post" action="/cast"><input type="hidden" name="csrf" value="{CSRF}"><button name="action" value="Play">Play</button> <button name="action" value="Pause">Pause</button> <button name="action" value="Stop">Stop</button><label>Volume <input name="volume" type="number" min="0" max="100" value="20"></label><button name="action" value="Volume">Set volume</button><label>Seek to seconds <input name="seconds" type="number" min="0" value="0"></label><button name="action" value="Seek">Seek</button></form></article>'
+        controls=f'<article class="wide"><h2>Now playing · physical radio</h2><p id="state">Loading…</p><h3 id="title">—</h3><p id="artist"></p><progress id="progress" value="0" max="1"></progress><p id="position">—</p><p id="formats"></p><p id="source"></p><p id="virtual"></p><small>Playback controls below target the integrated cast bridge, not other players.</small><p id="current-volume"></p><form method="post" action="/cast"><input type="hidden" name="csrf" value="{CSRF}"><button name="action" value="Play">Play</button> <button name="action" value="Pause">Pause</button> <button name="action" value="Stop">Stop</button><label>Volume <input name="volume" type="number" min="0" max="100" value="20"></label><button name="action" value="Volume">Set volume</button><label>Seek to seconds <input name="seconds" type="number" min="0" value="0"></label><button name="action" value="Seek">Seek</button></form></article>'
         body = ("""<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>ReVanced Control Center</title><style>body{background:#10151e;color:#eef2f7;font:16px system-ui;margin:40px auto;padding:0 20px;max-width:900px}main{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:16px;align-items:start}article{background:#1b2533;padding:22px;border-radius:12px} .wide{grid-column:1/-1}dl{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}dd{margin:0;overflow-wrap:anywhere}dt{color:#aab6c7}progress{width:100%;accent-color:#93c5fd}h3{font-size:25px;margin:12px 0}h2{font-size:18px;color:#93c5fd}small{color:#aab6c7}label{display:block;margin:10px 0}input{display:block;width:90%;padding:7px;background:#10151e;color:white;border:1px solid #536078}button{padding:8px;background:#93c5fd;border:0;border-radius:5px}a{color:#93c5fd}</style><h1>ReVanced MediaYou</h1><p>Control Center · Integrated development preview</p><main>""" + cards + controls + devices + weather + """</main><p><a href="/">Refresh status</a></p><small>Last update: <span id="updated">—</span>. Weather changes apply to the integrated proxy.</small><script>
 const put=(id,value)=>document.getElementById(id).textContent=value;
 const sec=t=>String(t||"0").split(":").reduce((a,b)=>a*60+(Number(b)||0),0);
@@ -157,9 +173,9 @@ const d=await res.json(),p=d.playback;
 put("proxy",d.proxy);put("bridge",d.bridge);put("radio",d.radio);put("state",p.state);
 put("title",p.title||"No track metadata");put("artist",[p.artist,p.album].filter(Boolean).join(" · "));
 const bar=document.getElementById("progress");bar.max=Math.max(1,sec(p.duration));bar.value=Math.min(bar.max,sec(p.position));
-put("position",p.position+" / "+p.duration);put("formats",(p.input_format||"Input unknown")+" → "+p.output_format);
+put("position",p.position+" / "+p.duration);put("formats","Radio format: "+(p.input_format||"Not reported"));put("source","Stream host: "+(p.source||"Not reported"));put("virtual","Integrated bridge: "+d.virtual.state+" · "+(d.virtual.title||"No track metadata")+(d.virtual.input_format?" · "+d.virtual.input_format:""));
 put("current-volume","Radio volume: "+(p.volume===null?"Unavailable":p.volume+"%"));put("updated",d.updated);
-}catch(e){put("updated","Refresh failed");}finally{setTimeout(refresh,3000);}
+}catch(e){put("updated","Refresh failed");}finally{setTimeout(refresh,5000);}
 }
 refresh();
 </script></html>""").encode()
