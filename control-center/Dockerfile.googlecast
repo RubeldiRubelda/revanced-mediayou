@@ -1,0 +1,6 @@
+FROM python:3.12-slim
+RUN apt-get update && apt-get install -y --no-install-recommends openssl && rm -rf /var/lib/apt/lists/* && pip install --no-cache-dir zeroconf==0.147.0
+WORKDIR /app
+COPY googlecast.py .
+USER 65534:65534
+CMD ["sh","-c","umask 077; openssl req -x509 -newkey rsa:2048 -nodes -days 365 -subj /CN=ReVanced-LAN -keyout /tmp/key.pem -out /tmp/cert.pem 2>/dev/null && exec python -u googlecast.py"]
