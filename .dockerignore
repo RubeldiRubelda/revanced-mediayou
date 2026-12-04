@@ -1,0 +1,5 @@
+.git
+.env
+recordings
+__pycache__
+*.pcap*
