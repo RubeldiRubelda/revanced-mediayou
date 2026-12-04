@@ -1,4 +1,4 @@
-import os, socket, threading, time, subprocess, urllib.request, uuid, xml.etree.ElementTree as ET
+import os, socket, threading, time, subprocess, urllib.request, uuid, re, xml.etree.ElementTree as ET
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit
 from xml.sax.saxutils import escape
@@ -126,11 +126,81 @@ def dispatch(s,a,v):
             if state["generation"]==gen: cancel(); state.update(status="STOPPED",start=0)
         raise
     return {}
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise ValueError("Media redirect rejected")
+
+def media_request(uri, method="GET", headers=None):
+    if not allowed(uri): raise ValueError("Media URL rejected")
+    return urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect()).open(
+        urllib.request.Request(uri, method=method, headers=headers or {}), timeout=8)
+
 class Handler(BaseHTTPRequestHandler):
+    def input_range(self, head=False):
+        if self.client_address[0] not in (IP,"127.0.0.1"): return self.send(403)
+        with lock:
+            gen=state["generation"]; uri=state["uri"]
+            if self.path!=f"/input/{gen}" or not uri: return self.send(404)
+        started=False
+        try:
+            with media_request(uri,"HEAD") as upstream:
+                total=int(upstream.headers["Content-Length"])
+                mime=upstream.headers.get("Content-Type","application/octet-stream")
+            if not 0<total<=512*1024*1024: raise ValueError("Invalid media length")
+            first,last=0,total-1
+            requested=self.headers.get("Range")
+            if requested:
+                match=re.fullmatch(r"bytes=(\d+)-(\d*)",requested)
+                suffix=re.fullmatch(r"bytes=-(\d+)",requested)
+                if match:
+                    first=int(match[1]); last=min(total-1,int(match[2])) if match[2] else total-1
+                elif suffix:
+                    first=max(0,total-int(suffix[1]))
+                else:
+                    first=total
+                if first>=total or last<first:
+                    self.send_response(416); self.send_header("Content-Range",f"bytes */{total}"); self.send_header("Content-Length","0"); self.end_headers(); return
+            def block(offset):
+                end=min(last,offset+65535)
+                for attempt in range(2):
+                    with lock:
+                        if state["generation"]!=gen: raise ValueError("Superseded media")
+                    try:
+                        with media_request(uri,headers={"Range":f"bytes={offset}-{end}","Accept-Encoding":"identity"}) as upstream:
+                            if upstream.status!=206 or upstream.headers.get("Content-Range")!=f"bytes {offset}-{end}/{total}":
+                                raise ValueError("Unexpected upstream range")
+                            data=upstream.read(end-offset+2)
+                            if len(data)!=end-offset+1: raise ValueError("Incomplete block")
+                            return data
+                    except (OSError,ValueError):
+                        if attempt: raise
+                        time.sleep(.25)
+            # Verify the first block before returning success to FFmpeg.
+            data=b"" if head else block(first)
+            self.send_response(206 if requested else 200)
+            self.send_header("Content-Type",mime)
+            self.send_header("Content-Length",str(last-first+1))
+            self.send_header("Accept-Ranges","bytes")
+            if requested: self.send_header("Content-Range",f"bytes {first}-{last}/{total}")
+            self.end_headers(); started=True
+            if head:return
+            offset=first
+            while True:
+                self.wfile.write(data); offset+=len(data)
+                if offset>last:break
+                data=block(offset)
+        except (OSError,ValueError,KeyError,TypeError) as e:
+            print("Range adapter:",type(e).__name__,getattr(e,"code",""),flush=True)
+            if not started:self.send(502)
+    def do_HEAD(self):
+        if self.path.startswith("/input/"): return self.input_range(True)
+        self.send_response(404); self.end_headers()
+
     def log_message(self,*args): pass
     def send(self,code,data=b"",kind="text/xml"):
         self.send_response(code); self.send_header("Content-Type",kind); self.send_header("Content-Length",str(len(data))); self.end_headers(); self.wfile.write(data)
     def do_GET(self):
+        if self.path.startswith("/input/"): return self.input_range()
         if self.client_address[0] not in (RADIO,PHONE,IP,"127.0.0.1"): return self.send(403)
         if self.path.startswith("/cover/"):
             with lock:
@@ -148,7 +218,8 @@ class Handler(BaseHTTPRequestHandler):
             with lock:
                 gen=state["generation"]; uri=state["uri"]; offset=state["offset"]
                 if self.path!=f"/stream/{gen}.mp3" or not uri: return self.send(404)
-                p=subprocess.Popen(["ffmpeg","-nostdin","-hide_banner","-loglevel","error","-rw_timeout","10000000","-ss",str(offset),"-i",uri,"-vn","-c:a","libmp3lame","-b:a","128k","-ar","44100","-ac","2","-f","mp3","pipe:1"],stdout=subprocess.PIPE); processes.add(p)
+                source=f"{BASE}/input/{gen}" if os.getenv("RANGE_ADAPTER","false").lower()=="true" else uri
+                p=subprocess.Popen(["ffmpeg","-nostdin","-hide_banner","-loglevel","error","-rw_timeout","10000000","-ss",str(offset),"-i",source,"-vn","-c:a","libmp3lame","-b:a","128k","-ar","44100","-ac","2","-f","mp3","pipe:1"],stdout=subprocess.PIPE); processes.add(p)
             try:
                 first=p.stdout.read(4096)
                 if not first: return self.send(502)
