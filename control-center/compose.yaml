@@ -1,10 +1,31 @@
 services:
+  proxy:
+    build: ..
+    ports:
+      - "${BRIDGE_IP}:${HTTP_PORT:-8088}:8080"
+    env_file: .env
+    volumes:
+      - ./config:/config:ro
+      - ./recordings:/data/recordings
+    restart: unless-stopped
+    security_opt: [no-new-privileges:true]
+    cap_drop: [ALL]
+  cast:
+    build:
+      context: .
+      dockerfile: Dockerfile.cast
+    network_mode: host
+    env_file: .env
+    restart: unless-stopped
+    security_opt: [no-new-privileges:true]
+    cap_drop: [ALL]
   panel:
     build: .
     network_mode: host
     env_file: .env
+    volumes:
+      - ./config:/config
     restart: unless-stopped
     read_only: true
-    security_opt:
-      - no-new-privileges:true
+    security_opt: [no-new-privileges:true]
     cap_drop: [ALL]
