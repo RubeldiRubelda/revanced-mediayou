@@ -1,0 +1,7 @@
+.env
+recordings/
+__pycache__/
+*.pyc
+*.pcap
+*.pcapng
+*.body
