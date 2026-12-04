@@ -2,6 +2,26 @@ import os, socket, threading, time, subprocess, urllib.request, uuid, xml.etree.
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit
 from xml.sax.saxutils import escape
+from metadata import lookup, cover
+UPNP='urn:schemas-upnp-org:metadata-1-0/upnp/'
+DC='http://purl.org/dc/elements/1.1/'
+ET.register_namespace('upnp',UPNP)
+ET.register_namespace('dc',DC)
+ET.register_namespace('', 'urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/')
+
+def enriched(meta,duration):
+    try:
+        root=ET.fromstring(meta)
+        item=next(n for n in root.iter() if local(n.tag)=='item')
+        fields={local(n.tag):n.text or '' for n in item}
+        if fields.get('artist') and fields.get('albumArtURI'): return meta
+        result=lookup(fields.get('title',''),duration,fields.get('artist') or fields.get('creator',''))
+        for key in ('artist','album'):
+            if result.get(key) and not fields.get(key): ET.SubElement(item,'{'+UPNP+'}'+key).text=result[key]
+        release=result.get('release')
+        if release and not fields.get('albumArtURI') and cover(release): ET.SubElement(item,'{'+UPNP+'}albumArtURI').text=BASE+'/cover/'+release+'.jpg'
+        return ET.tostring(root,encoding='unicode') if result else meta
+    except (ET.ParseError,StopIteration,ValueError): return meta
 IP=os.environ["BRIDGE_IP"]; RADIO=os.environ["RADIO_IP"]; PHONE=os.environ["PHONE_IP"]; PORT=int(os.getenv("CAST_PORT","8091"))
 BASE=f"http://{IP}:{PORT}"; UDN="uuid:"+str(uuid.uuid5(uuid.NAMESPACE_DNS,"revanced-cast-"+IP+":"+str(PORT))); DEVICE="urn:schemas-upnp-org:device:MediaRenderer:1"; SOAP="http://schemas.xmlsoap.org/soap/envelope/"
 SERVICES=["AVTransport","RenderingControl","ConnectionManager"]; urn=lambda s:f"urn:schemas-upnp-org:service:{s}:1"
@@ -66,7 +86,7 @@ def dispatch(s,a,v):
             a="Play"
         if a=="Play":
             if not state["uri"]: raise ValueError("No URI")
-            cancel(); gen=state["generation"]; url=f"{BASE}/stream/{gen}.mp3"; meta=output_meta(state["meta"],url); state.update(status="TRANSITIONING",start=0)
+            cancel(); gen=state["generation"]; url=f"{BASE}/stream/{gen}.mp3"; rawmeta=state["meta"]; duration=state["duration"]; state.update(status="TRANSITIONING",start=0)
         elif a in ("Stop","Pause"):
             offset=pos() if a=="Pause" else 0; cancel(); gen=state["generation"]; state.update(status="PAUSED_PLAYBACK" if a=="Pause" else "STOPPED",offset=offset,start=0)
         elif a=="GetTransportInfo": return dict(CurrentTransportState=state["status"],CurrentTransportStatus="OK",CurrentSpeed="1")
@@ -77,6 +97,11 @@ def dispatch(s,a,v):
         else: raise ValueError("Unsupported action")
     try:
         if a=="Play":
+            augmented=enriched(rawmeta,duration)
+            with lock:
+                if state["generation"]!=gen: return {}
+                state["meta"]=augmented
+            meta=output_meta(augmented,url)
             radio(s,"SetAVTransportURI",dict(InstanceID=0,CurrentURI=url,CurrentURIMetaData=meta)); radio(s,"Play",dict(InstanceID=0,Speed=1))
             with lock:
                 if state["generation"]==gen: state.update(status="PLAYING",start=time.monotonic())
@@ -92,6 +117,13 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(code); self.send_header("Content-Type",kind); self.send_header("Content-Length",str(len(data))); self.end_headers(); self.wfile.write(data)
     def do_GET(self):
         if self.client_address[0] not in (RADIO,PHONE,IP,"127.0.0.1"): return self.send(403)
+        if self.path.startswith("/cover/"):
+            with lock:
+                target=BASE+self.path
+                if target not in state["meta"]: return self.send(404)
+            if not self.path.endswith(".jpg"): return self.send(404)
+            data=cover(self.path[7:-4])
+            return self.send(200,data,"image/jpeg") if data else self.send(404)
         if self.path=="/root.xml": return self.send(200,desc())
         if self.path=="/health": return self.send(200,b"OK","text/plain")
         for s in SERVICES:
